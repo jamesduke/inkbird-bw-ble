@@ -438,15 +438,21 @@ sensor:
           id(white_meat).publish_state(NAN);
         }
       }
-      // Byte 40 (verify) — only present in full-size FF03 packets; our
-      // INT-12-BW only sends 7-byte FF03, so this rarely fires. Kept as
-      // belt-and-suspenders for other models in the family.
+      // Byte 40 (verify) — present in legacy full-size FF03 packets.
+      // INT-12-BW newer models send 7-byte FF03 packets where byte 6 acts as the verify signal.
+      bool verify = false;
+      int verify_byte = 0;
       if (x.size() > 40) {
-        bool verify = (x[40] != 0);
-        if (verify && !id(g_authed)) {
-          ESP_LOGI("inkbird", "AUTH ACCEPTED via FF03 byte 40 = %d", x[40]);
-          id(g_authed) = true;
-        }
+        verify = (x[40] != 0);
+        verify_byte = x[40];
+      } else if (x.size() >= 7) {
+        verify = (x[6] != 0);
+        verify_byte = x[6];
+      }
+      
+      if (verify && !id(g_authed)) {
+        ESP_LOGI("inkbird", "AUTH ACCEPTED via FF03 byte = %d", verify_byte);
+        id(g_authed) = true;
       }
       return NAN;
 
