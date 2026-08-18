@@ -105,6 +105,8 @@ globals:
   - id: g_init_sent
     type: bool
     initial_value: 'false'
+  - id: g_cmd_queue
+    type: inkbird_proto::CommandQueue
 
 ble_client:
   - mac_address: ${inkbird_mac}
@@ -115,7 +117,12 @@ ble_client:
             id(g_authed) = false;
             id(g_init_sent) = false;
             id(g_have_challenge) = false;
-            ESP_LOGI("inkbird", "Connected, awaiting subscriptions to settle");
+            id(g_cmd_queue).clear();
+            uint16_t mtu = id(inkbird)->get_mtu();
+            if (mtu < 23) mtu = 23;
+            id(g_cmd_queue).set_mtu(mtu);
+            ESP_LOGI("inkbird", "Connected (negotiated MTU=%u, max write payload=%u bytes), awaiting subscriptions to settle",
+                     mtu, id(g_cmd_queue).get_max_payload());
         - delay: 2s
         - lambda: 'ESP_LOGI("inkbird", "Requesting challenge: 01 FB");'
         - ble_client.ble_write:
@@ -129,9 +136,26 @@ ble_client:
             id(g_authed) = false;
             id(g_init_sent) = false;
             id(g_have_challenge) = false;
+            id(g_cmd_queue).clear();
             ESP_LOGI("inkbird", "Disconnected");
 
 script:
+  - id: flush_command_queue
+    then:
+      - while:
+          condition:
+            lambda: 'return !id(g_cmd_queue).empty();'
+          then:
+            - ble_client.ble_write:
+                id: inkbird
+                service_uuid: ${svc_ff00}
+                characteristic_uuid: ${chr_ff02}
+                value: !lambda |-
+                  std::vector<uint8_t> pkt = id(g_cmd_queue).pop_next_packet();
+                  ESP_LOGD("inkbird", "Flushing queued packet (%u bytes)", (uint32_t)pkt.size());
+                  return pkt;
+            - delay: 150ms
+
   - id: send_auth_response
     then:
       - lambda: |-
@@ -141,56 +165,25 @@ script:
             off += snprintf(hex + off, sizeof(hex) - off, "%02x ", id(g_challenge)[i]);
           }
           ESP_LOGI("inkbird", "Building auth response for challenge: %s", hex);
-      - ble_client.ble_write:
-          id: inkbird
-          service_uuid: ${svc_ff00}
-          characteristic_uuid: ${chr_ff02}
-          value: !lambda |-
-            uint8_t challenge[6];
-            for (int i = 0; i < 6; i++) challenge[i] = id(g_challenge)[i];
-            return inkbird_proto::build_fc_frame(challenge);
-      - lambda: 'ESP_LOGI("inkbird", "Auth response 08 FC sent");'
+          uint8_t challenge[6];
+          for (int i = 0; i < 6; i++) challenge[i] = id(g_challenge)[i];
+          id(g_cmd_queue).push_priority_frame(inkbird_proto::build_fc_frame(challenge));
+      - script.execute: flush_command_queue
+      - lambda: 'ESP_LOGI("inkbird", "Auth response 08 FC queued & sent");'
 
   - id: send_init_after_auth
     then:
-      - lambda: 'ESP_LOGI("inkbird", "Auth accepted, sending clock sync + init blob");'
-      - ble_client.ble_write:
-          id: inkbird
-          service_uuid: ${svc_ff00}
-          characteristic_uuid: ${chr_ff02}
-          value: !lambda 'return inkbird_proto::build_clock_sync();'
-      - delay: 200ms
-      # Init read blob — asks the device to report all stored settings back
-      # via FF02 NOTIFY. The handler below parses and publishes them to HA.
-      - ble_client.ble_write:
-          id: inkbird
-          service_uuid: ${svc_ff00}
-          characteristic_uuid: ${chr_ff02}
-          value: [
-            0x01, 0x04,            # read temp unit
-            0x02, 0x02, 0x01,      # read target probe 1
-            0x02, 0x02, 0x02,      # read target probe 2
-            0x01, 0x06,            # read brightness
-            0x02, 0x0A, 0xFF,      # read calibration (all probes)
-            0x01, 0x0C,            # read volume/mute
-            0x01, 0x11,            # read alarm config
-            0x01, 0x42,            # read wifi mode
-            0x01, 0x15,            # read device info (fw, wifi mac, probes)
-            0x01, 0x24,            # read pre-alarm
-            0x02, 0x26, 0x01,      # read cook timer probe 1
-            0x02, 0x26, 0x02,      # read cook timer probe 2
-            0x02, 0x37, 0x01,      # read base name
-            0x02, 0x37, 0x02,      # read probe 1 name
-            0x02, 0x37, 0x03,      # read probe 2 name
-            0x01, 0x41             # read auto-sleep
-          ]
-      - delay: 200ms
-      # Steady-state polls: temp/state/battery on every cycle
-      - ble_client.ble_write:
-          id: inkbird
-          service_uuid: ${svc_ff00}
-          characteristic_uuid: ${chr_ff02}
-          value: [0x02, 0xF1, 0x01, 0x02, 0xF1, 0x03, 0x02, 0xF1, 0x19]
+      - lambda: |-
+          uint16_t mtu = id(inkbird)->get_mtu();
+          if (mtu < 23) mtu = 23;
+          id(g_cmd_queue).set_mtu(mtu);
+          ESP_LOGI("inkbird", "Auth accepted, queueing 17 initial query settings (MTU=%u, payload limit=%u bytes)",
+                   mtu, id(g_cmd_queue).get_max_payload());
+          // Queue all 17 initial query settings (clock sync + 16 state report queries)
+          id(g_cmd_queue).enqueue_frames(inkbird_proto::build_init_query_frames());
+          // Queue steady-state poll frame (temp/state/battery)
+          id(g_cmd_queue).enqueue_frame({0x02, 0xF1, 0x01, 0x02, 0xF1, 0x03, 0x02, 0xF1, 0x19});
+      - script.execute: flush_command_queue
       - lambda: 'ESP_LOGI("inkbird", "Init complete, steady-state polls dispatched");'
 
 sensor:
@@ -740,6 +733,7 @@ button:
             id(g_authed) = false;
             id(g_init_sent) = false;
             id(g_have_challenge) = false;
+            id(g_cmd_queue).clear();
         - ble_client.disconnect:
             id: inkbird
 
